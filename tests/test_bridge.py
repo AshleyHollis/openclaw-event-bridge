@@ -2,7 +2,9 @@ import base64
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -49,7 +51,7 @@ class Receiver:
             return 200, json.dumps({"challenge": obj["challenge"]}).encode()
         assert headers["webhook-id"] == obj["eventId"]
         self.calls.append((url, obj["eventId"], headers))
-        if url.endswith("/blocked"):
+        if url.endswith("/blocked") or "/blocked-" in url:
             self.entered.set()
             self.release.wait(5)
         status = self.status.get(url, 200)
@@ -86,6 +88,16 @@ class PublisherTests(unittest.TestCase):
     def subscription(self, url="https://callbacks.example.net/ok", instance="test-gateway", secret=SECRET, ttl=None):
         return {"name": "automation.failed", "arguments": {"instanceId": instance}, "delivery": {"mode": "webhook", "url": url, "secret": secret}, "ttlMs": ttl}
 
+    def test_scope_configuration_fails_closed(self):
+        for group in ("producers", "subscribers"):
+            for field, value in (("instances", "test-gateway"), ("projects", "test-project"), ("events", "automation.failed"), ("instances", [""]), ("events", ["unknown.event"])):
+                invalid = config()
+                invalid[group][0][field] = value
+                Path(self.cfg).write_text(json.dumps(invalid), encoding="utf-8")
+                with self.subTest(group=group, field=field, value=value):
+                    with self.assertRaises(ValueError):
+                        self.bridge.authenticate(group, invalid[group][0]["token"])
+
     def test_fanout_is_independent_and_unsubscribe_stops_delivery(self):
         blocked = self.subscription("https://callbacks.example.net/blocked")
         normal = self.subscription()
@@ -107,6 +119,22 @@ class PublisherTests(unittest.TestCase):
         self.bridge.publish(self.producer, event("evt_test_002"))
         wait_for(lambda: (blocked["delivery"]["url"], "evt_test_002") in self.receiver.displayed)
         self.assertNotIn((normal["delivery"]["url"], "evt_test_002"), self.receiver.displayed)
+
+    def test_one_owner_cannot_occupy_all_delivery_workers(self):
+        other_token = "other-" + "o" * 40
+        cfg = config()
+        cfg["subscribers"].append({**cfg["subscribers"][0], "id": "other", "token": other_token})
+        Path(self.cfg).write_text(json.dumps(cfg), encoding="utf-8")
+        for i in range(4):
+            self.bridge.subscribe(self.subscriber, self.subscription(f"https://callbacks.example.net/blocked-{i}"))
+        self.bridge.publish(self.producer, event())
+        self.assertTrue(self.receiver.entered.wait(2))
+        # Allow all currently eligible workers to claim their deliveries.
+        time.sleep(0.2)
+        other = self.bridge.authenticate("subscribers", other_token)
+        self.bridge.subscribe(other, self.subscription("https://callbacks.example.net/healthy"))
+        self.bridge.publish(self.producer, event("evt_second"))
+        wait_for(lambda: ("https://callbacks.example.net/healthy", "evt_second") in self.receiver.displayed, timeout=2)
 
     def test_idempotency_rotation_revocation_and_terminal_failure(self):
         params = self.subscription()
@@ -161,11 +189,50 @@ class PublisherTests(unittest.TestCase):
             self.bridge.publish(self.producer, job)
 
     def test_callback_rejects_private_dns_before_connecting(self):
-        addresses = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
-        with patch("socket.getaddrinfo", return_value=addresses), patch("socket.socket") as dial:
+        with patch("socket.socket") as dial:
             with self.assertRaises(OSError):
-                webhook("https://callbacks.example.net/", b"{}", {})
+                webhook("https://localhost/", b"{}", {})
             dial.assert_not_called()
+
+    def test_https_response_trickle_hits_total_deadline(self):
+        openssl = shutil.which("openssl")
+        if not openssl and os.name == "nt":
+            openssl = r"C:\Program Files\Git\usr\bin\openssl.exe"
+        self.assertTrue(openssl and Path(openssl).is_file(), "openssl is required for the local HTTPS test")
+        cert = Path(self.temp.name) / "test-cert.pem"
+        key = Path(self.temp.name) / "test-key.pem"
+        subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost", "-keyout", str(key), "-out", str(cert)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_context.load_cert_chain(cert, key)
+        client_context = ssl.create_default_context(cafile=str(cert))
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        def trickle():
+            try:
+                raw, _ = listener.accept()
+                with server_context.wrap_socket(raw, server_side=True) as stream:
+                    stream.recv(8192)
+                    stream.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+                    for _ in range(100):
+                        stream.sendall(b"x")
+                        time.sleep(0.1)
+            except OSError:
+                pass
+            finally:
+                listener.close()
+        thread = threading.Thread(target=trickle, daemon=True)
+        thread.start()
+        addresses = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+        started = time.monotonic()
+        try:
+            with patch("bridge.resolve_callback", return_value=addresses), patch("bridge.public_address", return_value=True), patch("bridge.CALLBACK_TIMEOUT", 0.6), patch("bridge.ssl.create_default_context", return_value=client_context):
+                with self.assertRaises(OSError):
+                    webhook(f"https://localhost:{port}/", b"{{}}", {"Content-Type": "application/json"})
+            self.assertLess(time.monotonic() - started, 2)
+        finally:
+            thread.join(2)
 
     def test_mcp_http_lifecycle_and_producer_isolation(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -191,6 +258,9 @@ class PublisherTests(unittest.TestCase):
             self.assertEqual(len(rpc("events/list")["result"]["events"]), 2)
             self.assertIn("id", rpc("events/subscribe", self.subscription())["result"])
             self.assertEqual(post("/publish", SUBSCRIBER, event())[0], 401)
+            for invalid_id in ("evt_😀", "evt_bad\r\nInjected: value", "", "x" * 201):
+                self.assertEqual(post("/publish", PRODUCER, event(invalid_id))[0], 400)
+            self.assertEqual(self.bridge.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0)
             self.assertEqual(post("/publish", PRODUCER, event())[0], 200)
             wait_for(lambda: bool(self.receiver.calls))
             self.assertEqual(rpc("events/unsubscribe", self.subscription())["result"], {})

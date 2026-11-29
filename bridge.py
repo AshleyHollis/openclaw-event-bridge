@@ -7,10 +7,13 @@ import http.client
 import ipaddress
 import json
 import os
+import re
 import secrets
 import socket
 import sqlite3
 import ssl
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -22,6 +25,8 @@ DEFAULT_TTL = 24 * 60 * 60 * 1000
 MAX_TTL = 7 * DEFAULT_TTL
 ROTATION_SECONDS = 300
 MAX_ATTEMPTS = 8
+CALLBACK_TIMEOUT = 10
+RESOLVER_SLOTS = threading.BoundedSemaphore(4)
 FIELDS = {
     "automation.failed": ("instanceId", "automationId", "summary"),
     "job.needs_input": ("instanceId", "projectId", "jobId", "questionId", "question"),
@@ -66,29 +71,73 @@ def check_url(url):
     return parsed, port
 
 
+def resolve_callback(host, port, timeout):
+    # getaddrinfo cannot be cancelled portably in a Python thread. A bounded
+    # subprocess lets a DNS stall be terminated without leaking workers.
+    expires = time.monotonic() + timeout
+    if timeout <= 0 or not RESOLVER_SLOTS.acquire(timeout=timeout):
+        raise OSError("callback DNS deadline exceeded")
+    try:
+        remaining = expires - time.monotonic()
+        if remaining <= 0:
+            raise OSError("callback DNS deadline exceeded")
+        code = "import json,socket,sys; h,p=json.load(sys.stdin); json.dump(socket.getaddrinfo(h,p,type=socket.SOCK_STREAM),sys.stdout)"
+        result = subprocess.run([sys.executable, "-I", "-c", code], input=json.dumps([host, port]),
+                                capture_output=True, text=True, timeout=remaining, check=True)
+        return [(family, kind, proto, canon, tuple(address)) for family, kind, proto, canon, address in json.loads(result.stdout)]
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        raise OSError("callback DNS failed") from exc
+    finally:
+        RESOLVER_SLOTS.release()
+
+
+def public_address(address):
+    ip = ipaddress.ip_address(address.split("%", 1)[0])
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return not (not ip.is_global or ip.is_multicast or ip.is_reserved
+                or (isinstance(ip, ipaddress.IPv6Address) and (ip not in ipaddress.ip_network("2000::/3")
+                    or ip in ipaddress.ip_network("2001::/23") or ip in ipaddress.ip_network("2002::/16"))))
+
+
 def webhook(url, body, headers):
     """Resolve each request, reject non-public answers, dial IP while checking TLS hostname."""
     parsed, port = check_url(url)
-    addresses = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+    deadline = time.monotonic() + CALLBACK_TIMEOUT
+    addresses = resolve_callback(parsed.hostname, port, CALLBACK_TIMEOUT)
     if not addresses:
         raise OSError("callback has no addresses")
     for _, _, _, _, addr in addresses:
-        ip = ipaddress.ip_address(addr[0].split("%", 1)[0])
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-            ip = ip.ipv4_mapped
-        if (not ip.is_global or ip.is_multicast or ip.is_reserved
-                or (isinstance(ip, ipaddress.IPv6Address) and (ip not in ipaddress.ip_network("2000::/3")
-                    or ip in ipaddress.ip_network("2001::/23") or ip in ipaddress.ip_network("2002::/16")))):
+        if not public_address(addr[0]):
             raise OSError("callback address is not public")
     last = None
     for family, socktype, proto, _, address in addresses:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         sock = None
+        active = [None]
+        active_lock = threading.Lock()
+        def interrupt():
+            with active_lock:
+                if active[0] is not None:
+                    try:
+                        active[0].shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+        timer = threading.Timer(remaining, interrupt)
         try:
             sock = socket.socket(family, socktype, proto)
-            sock.settimeout(10)
+            with active_lock:
+                active[0] = sock
+            timer.start()
+            sock.settimeout(remaining)
             sock.connect(address)
-            tls = ssl.create_default_context().wrap_socket(sock, server_hostname=parsed.hostname)
-            conn = http.client.HTTPConnection(parsed.hostname, port, timeout=10)
+            with active_lock:
+                tls = ssl.create_default_context().wrap_socket(sock, server_hostname=parsed.hostname, do_handshake_on_connect=False)
+                active[0] = tls
+            tls.do_handshake()
+            conn = http.client.HTTPConnection(parsed.hostname, port, timeout=remaining)
             conn.sock = tls
             path = parsed.path or "/"
             if parsed.query:
@@ -102,14 +151,18 @@ def webhook(url, body, headers):
             return status, data
         except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
             last = exc
-            if sock:
-                sock.close()
+        finally:
+            timer.cancel()
+            with active_lock:
+                if active[0] is not None:
+                    active[0].close()
     raise OSError("callback connection failed") from last
 
 
 class Bridge:
     def __init__(self, db_path, config_path, transport=webhook, workers=4):
         self.config_path, self.transport = config_path, transport
+        self.owner_limit = max(1, workers // 2)
         self.lock = threading.RLock()
         self.condition = threading.Condition(self.lock)
         self.sub_locks = {}
@@ -154,6 +207,13 @@ class Bridge:
             ids = [p["id"] for p in config[group]]
             if len(set(ids)) != len(ids) or any(not isinstance(i, str) or not i for i in ids):
                 raise ValueError("invalid identity")
+            for principal in config[group]:
+                for field in ("events", "instances", "projects"):
+                    values = principal.get(field)
+                    if not isinstance(values, list) or any(not isinstance(v, str) or not v for v in values):
+                        raise ValueError("invalid scope")
+                if any(name not in FIELDS for name in principal["events"]):
+                    raise ValueError("invalid event scope")
         return config
 
     def authenticate(self, group, token):
@@ -259,7 +319,7 @@ class Bridge:
         if not isinstance(event, dict) or set(event) != {"eventId", "name", "timestamp", "data"}:
             raise ValueError("invalid envelope")
         event_id, name, timestamp, data = event["eventId"], event["name"], event["timestamp"], event["data"]
-        if not isinstance(event_id, str) or not event_id or len(event_id) > 200 or name not in FIELDS or not isinstance(data, dict) or set(data) != {"schemaVersion", *FIELDS[name]} or type(data["schemaVersion"]) is not int or data["schemaVersion"] != 1:
+        if not isinstance(event_id, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}", event_id) is None or name not in FIELDS or not isinstance(data, dict) or set(data) != {"schemaVersion", *FIELDS[name]} or type(data["schemaVersion"]) is not int or data["schemaVersion"] != 1:
             raise ValueError("invalid event")
         if any(not isinstance(data[k], str) or not data[k] or len(data[k]) > (4096 if k in ("question", "summary") else 200) for k in FIELDS[name]):
             raise ValueError("invalid event fields")
@@ -296,10 +356,14 @@ class Bridge:
                     return
                 row = self.db.execute("""SELECT * FROM deliveries AS d WHERE d.state='pending' AND d.next_at<=?
                     AND NOT EXISTS (SELECT 1 FROM deliveries AS busy WHERE busy.sub_id=d.sub_id AND busy.state='inflight')
-                    ORDER BY d.next_at LIMIT 1""", (time.time(),)).fetchone()
+                    AND (SELECT COUNT(*) FROM deliveries AS busy JOIN subscriptions AS bs ON bs.id=busy.sub_id
+                         WHERE busy.state='inflight' AND bs.owner=(SELECT owner FROM subscriptions WHERE id=d.sub_id)) < ?
+                    ORDER BY d.next_at LIMIT 1""", (time.time(), self.owner_limit)).fetchone()
                 if not row:
                     next_row = self.db.execute("""SELECT MIN(next_at) FROM deliveries AS d WHERE d.state='pending'
-                        AND NOT EXISTS (SELECT 1 FROM deliveries AS busy WHERE busy.sub_id=d.sub_id AND busy.state='inflight')""").fetchone()
+                        AND NOT EXISTS (SELECT 1 FROM deliveries AS busy WHERE busy.sub_id=d.sub_id AND busy.state='inflight')
+                        AND (SELECT COUNT(*) FROM deliveries AS busy JOIN subscriptions AS bs ON bs.id=busy.sub_id
+                             WHERE busy.state='inflight' AND bs.owner=(SELECT owner FROM subscriptions WHERE id=d.sub_id)) < ?""", (self.owner_limit,)).fetchone()
                     timeout = max(0.01, next_row[0] - time.time()) if next_row[0] is not None else None
                     self.condition.wait(timeout)
                     continue
