@@ -33,6 +33,8 @@ No supported independent feed exposing both a durable runner checkpoint and its 
 
 At the tested Gateway source commit, its [question manager](https://github.com/openclaw/openclaw/blob/ad6fe23aecb9b833d68139b0ddc9f239b894d2f1/src/gateway/question-manager.ts) explicitly keeps transient questions in memory. That question state does not by itself establish a persisted runner checkpoint or a replayable runner-owned feed.
 
+Codex is one possible runner, but its [rollout policy at revision `eb10d91`](https://github.com/openai/codex/blob/eb10d91e48ccbd0930427461fb392337addb1ac0/codex-rs/rollout/src/policy.rs) classifies `EventMsg::RequestUserInput` as transient. Its active request therefore does not by itself establish the required durable feed. This finding is specific to that revision; the intended runner has not been identified.
+
 ## Verification
 
 Run `node --test tests/gateway-adapter.test.mjs` for deterministic selection and outbox restart tests. Set `OPENCLAW_TEST_ENTRY` to the absolute path of the installed pinned `openclaw.mjs`, then run `node --test tests/gateway-host.test.mjs` to exercise a real isolated Gateway failure, bridge outage and recovery. The test checks `dist/build-info.json` for the exact version and commit above, creates synthetic credentials and state, uses loopback only, and deletes its own test state after stopping its children. `OPENCLAW_TEST_PYTHON` selects Python if needed. This test proves source-to-publisher behavior, not a visible Dot message.
