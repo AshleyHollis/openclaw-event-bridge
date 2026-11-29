@@ -1,4 +1,4 @@
-name: Synthetic publisher tests
+name: Synthetic bridge tests
 
 on:
   push:
@@ -16,3 +16,14 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m unittest discover -s tests -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: node --test tests/gateway-adapter.test.mjs
+      - name: Install pinned isolated Gateway
+        run: npm install --prefix "$RUNNER_TEMP/openclaw-host" --ignore-scripts --omit=optional --no-audit --no-fund openclaw@2026.9.1
+      - name: Exercise the pinned Gateway
+        env:
+          OPENCLAW_TEST_ENTRY: ${{ runner.temp }}/openclaw-host/node_modules/openclaw/openclaw.mjs
+        run: node --test tests/gateway-host.test.mjs
