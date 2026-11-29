@@ -29,6 +29,8 @@ The Gateway stream is **best effort**, not a durable feed: the Gateway drops eve
 
 No supported independent feed exposing both a durable runner checkpoint and its exact pending question was identified in the available issue and prior spike evidence. The spike used a synthetic job label; it was not a runner. A suitable runner-owned feed needs a persisted transition ID, project and job identities, checkpoint revision, exact question ID and question, and an independent subscriber cursor or durable outbox that can replay until acknowledged. Acknowledgment must not consume or alter the dashboard queue. The bridge can publish `job.needs_input` once such a feed exists; it must not infer it from a transcript, generic blocked status, or an agent turn ending.
 
+At the tested Gateway source commit, its [question manager](https://github.com/openclaw/openclaw/blob/ad6fe23aecb9b833d68139b0ddc9f239b894d2f1/src/gateway/question-manager.ts) explicitly keeps transient questions in memory. That question state does not by itself establish a persisted runner checkpoint or a replayable runner-owned feed.
+
 ## Verification
 
 Run `node --test tests/gateway-adapter.test.mjs` for deterministic selection and outbox restart tests. Set `OPENCLAW_TEST_ENTRY` to the absolute path of the installed pinned `openclaw.mjs`, then run `node --test tests/gateway-host.test.mjs` to exercise a real isolated Gateway failure, bridge outage and recovery. The test checks `dist/build-info.json` for the exact version and commit above, creates synthetic credentials and state, uses loopback only, and deletes its own test state after stopping its children. `OPENCLAW_TEST_PYTHON` selects Python if needed. This test proves source-to-publisher behavior, not a visible Dot message.
