@@ -2,10 +2,10 @@
 import { strict as assert } from 'node:assert';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { GatewayClient } from '@openclaw/gateway-client';
@@ -31,19 +31,30 @@ test('pinned Gateway failure reaches publisher after outage', { skip: !entry, ti
   Object.assign(env, { OPENCLAW_HOME: root, OPENCLAW_STATE_DIR: join(root, 'state'), OPENCLAW_CONFIG_PATH: configFile,
     OPENCLAW_AGENT_DIR: join(root, 'agent'), OPENCLAW_GATEWAY_TOKEN: token, OPENCLAW_DISABLE_BONJOUR: '1',
     OPENCLAW_EXEC_SHELL_SNAPSHOT: '0', OPENCLAW_NO_RESPAWN: '1', OPENCLAW_SKIP_CHANNELS: '1' });
-  const children = [];
-  const run = (bin, args, options) => { const child = spawn(bin, args, { windowsHide: true, ...options }); children.push(child); return child; };
+  const children = [], closures = new Map();
+  let spawnFailed = false;
+  const run = (bin, args, options) => {
+    const child = spawn(bin, args, { windowsHide: true, ...options });
+    child.on('error', () => { spawnFailed = true; });
+    closures.set(child, new Promise(r => child.once('close', r)));
+    children.push(child);
+    return child;
+  };
+  const waitUntil = fn => until(() => {
+    if (spawnFailed) throw new Error('isolated child process failed to start');
+    return fn();
+  });
   function cli(args) { return new Promise((yes, no) => {
     const child = run(process.execPath, [entry, ...args, '--port', String(gatewayPort)], { env, stdio: ['ignore', 'pipe', 'ignore'] });
     let output = ''; child.stdout.on('data', data => output += data); child.on('error', no);
-    child.on('exit', code => code === 0 ? yes(output) : no(new Error('isolated Gateway CLI failed')));
+    child.on('close', code => code === 0 ? yes(output) : no(new Error('isolated Gateway CLI failed')));
   }); }
   let observer, helper;
   try {
     run(process.execPath, [entry, 'gateway', '--bind', 'loopback', '--port', String(gatewayPort)], { env, stdio: 'ignore' });
     let ready = false;
     helper = new GatewayClient({ url: `ws://127.0.0.1:${gatewayPort}`, token, onHelloOk: () => { ready = true; }, onConnectError: () => {} });
-    helper.start(); await until(() => ready); await helper.stopAndWait();
+    helper.start(); await waitUntil(() => ready); await helper.stopAndWait();
     const output = await cli(['automations', 'add', '--at', '5m', '--name', 'synthetic-failure', '--command-argv', JSON.stringify([process.execPath, '-e', 'process.exit(7)']), '--no-deliver', '--json']);
     const job = JSON.parse(output.slice(output.indexOf('{'))); const jobId = job.id ?? job.job?.id;
     assert(jobId);
@@ -54,16 +65,16 @@ test('pinned Gateway failure reaches publisher after outage', { skip: !entry, ti
       if (message === 'Gateway observer connected with read scope.') connected = true;
       if (message.includes('retained for retry')) retained = true;
     });
-    await until(() => connected);
+    await waitUntil(() => connected);
     await cli(['automations', 'run', jobId]);
-    await until(() => retained);
+    await waitUntil(() => retained);
     // Verify the Gateway still serves its own jobs while the publisher is down.
     assert((await cli(['automations', 'list', '--json'])).includes(jobId));
     const bridgeConfig = join(root, 'bridge.json');
     await writeFile(bridgeConfig, JSON.stringify({ producers: [{ id: 'synthetic', token: producer, events: ['automation.failed'], instances: ['test-instance'], projects: [] }],
       subscribers: [{ id: 'synthetic', token: subscriber, events: ['automation.failed'], instances: ['test-instance'], projects: [] }] }));
     run(python, [resolve('bridge.py'), '--config', bridgeConfig, '--database', dbFile, '--port', String(bridgePort)], { stdio: 'ignore' });
-    const received = await until(() => {
+    const received = await waitUntil(() => {
       let db;
       try { db = new DatabaseSync(dbFile, { readOnly: true }); return db.prepare('SELECT body FROM events').get()?.body; }
       catch { return null; } finally { db?.close(); }
@@ -75,8 +86,13 @@ test('pinned Gateway failure reaches publisher after outage', { skip: !entry, ti
   } finally {
     if (observer) await observer.stop();
     if (helper) await helper.stopAndWait();
-    for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill();
-    await Promise.all(children.map(child => child.exitCode !== null || child.signalCode !== null ? Promise.resolve() : new Promise(r => child.once('exit', r))));
-    await rm(root, { recursive: true, force: true });
+    for (const child of children) if (child.pid && child.exitCode === null && child.signalCode === null) child.kill();
+    await Promise.all(closures.values());
+    const info = await lstat(root);
+    const actualRoot = await realpath(root), actualTemp = await realpath(tmpdir());
+    if (info.isSymbolicLink() || dirname(actualRoot) !== actualTemp || !basename(actualRoot).startsWith('openclaw-gateway-proof-')) {
+      throw new Error('refusing to remove an unexpected test directory');
+    }
+    await rm(actualRoot, { recursive: true, force: true });
   }
 });
