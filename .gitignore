@@ -3,3 +3,4 @@ __pycache__/
 *.sqlite*
 .venv/
 config.json
+node_modules/

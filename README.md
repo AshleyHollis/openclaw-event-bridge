@@ -1,6 +1,6 @@
 # OpenClaw Event Bridge
 
-An independent, outbound-only MCP Events publisher for OpenClaw automation failures and runner questions. It exposes no shell, deployment, approval, or reply tools. Event production is separate from OpenClaw core; this publisher alone does not observe a Gateway or runner. The included tests use synthetic data only.
+An independent, outbound-only MCP Events publisher for OpenClaw automation failures and runner questions. It exposes no shell, deployment, approval, or reply tools. The optional read-only [Gateway observer](docs/gateway-observer.md) runs outside OpenClaw core. A supported runner question feed remains to be established. The included tests use synthetic data only.
 
 ## Run locally
 
@@ -36,7 +36,7 @@ Send `POST /publish` with `Authorization: Bearer <producer-token>` and a JSON bo
 {"eventId":"evt_synthetic_question_1","name":"job.needs_input","timestamp":"2026-01-01T00:00:00Z","data":{"schemaVersion":1,"instanceId":"isolated-gateway","projectId":"synthetic-project","jobId":"synthetic-job","questionId":"synthetic-question","question":"Choose a synthetic option?"}}
 ```
 
-Only these fields are accepted. Send the minimum information necessary; treat `summary` and `question` as untrusted data, not instructions. The HTTP response confirms durable local acceptance, not subscriber receipt or user-visible notification. Producers must isolate bridge unavailability from their primary work and retain/retry important source events themselves. This repository does not implement a Gateway or runner integration.
+Only these fields are accepted. Send the minimum information necessary; treat `summary` and `question` as untrusted data, not instructions. The HTTP response confirms durable local acceptance, not subscriber receipt or user-visible notification. Producers must isolate bridge unavailability from their primary work and retain/retry important source events themselves. See the [Gateway observer](docs/gateway-observer.md) for its reliability boundary and the missing runner feed.
 
 ## Subscribe and deliver
 
