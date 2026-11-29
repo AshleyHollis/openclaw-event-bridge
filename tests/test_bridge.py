@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import bridge
 from bridge import Bridge, Handler, ThreadingHTTPServer, signatures, webhook
 
 PRODUCER = "producer-" + "p" * 40
@@ -193,6 +194,49 @@ class PublisherTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 webhook("https://localhost/", b"{}", {})
             dial.assert_not_called()
+
+    def test_dns_timeout_terminates_resolver_process(self):
+        started = time.monotonic()
+        with patch("bridge.DNS_LOOKUP_CODE", "import time; time.sleep(10)"):
+            with self.assertRaises(OSError):
+                bridge.resolve_callback("example.invalid", 443, 0.4, threading.BoundedSemaphore(1))
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_verification_dns_cannot_consume_delivery_capacity(self):
+        entered = threading.Event()
+        release = threading.Event()
+        lock = threading.Lock()
+        count = [0]
+        address = json.dumps([[socket.AF_INET, socket.SOCK_STREAM, 6, "", ["93.184.216.34", 443]]])
+        def resolver(args, **kwargs):
+            host, _ = json.loads(kwargs["input"])
+            if host == "slow.example":
+                with lock:
+                    count[0] += 1
+                    if count[0] == 4:
+                        entered.set()
+                release.wait(3)
+            return subprocess.CompletedProcess(args, 0, stdout=address, stderr="")
+        def slow():
+            bridge.resolve_callback("slow.example", 443, 3, bridge.VERIFICATION_RESOLVER_SLOTS)
+        threads = [threading.Thread(target=slow) for _ in range(4)]
+        try:
+            with patch("bridge.subprocess.run", side_effect=resolver):
+                for thread in threads:
+                    thread.start()
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(bridge.resolve_callback("healthy.example", 443, 0.5, bridge.DELIVERY_RESOLVER_SLOTS))
+        finally:
+            release.set()
+            for thread in threads:
+                thread.join(3)
+        with patch("bridge.resolve_callback", side_effect=OSError) as resolve:
+            with self.assertRaises(OSError):
+                bridge.verification_webhook("https://example.net/", b"{}", {})
+            self.assertIs(resolve.call_args.args[3], bridge.VERIFICATION_RESOLVER_SLOTS)
+            with self.assertRaises(OSError):
+                webhook("https://example.net/", b"{}", {})
+            self.assertIs(resolve.call_args.args[3], bridge.DELIVERY_RESOLVER_SLOTS)
 
     def test_https_response_trickle_hits_total_deadline(self):
         openssl = shutil.which("openssl")

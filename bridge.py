@@ -26,7 +26,9 @@ MAX_TTL = 7 * DEFAULT_TTL
 ROTATION_SECONDS = 300
 MAX_ATTEMPTS = 8
 CALLBACK_TIMEOUT = 10
-RESOLVER_SLOTS = threading.BoundedSemaphore(4)
+DELIVERY_RESOLVER_SLOTS = threading.BoundedSemaphore(4)
+VERIFICATION_RESOLVER_SLOTS = threading.BoundedSemaphore(4)
+DNS_LOOKUP_CODE = "import json,socket,sys; h,p=json.load(sys.stdin); json.dump(socket.getaddrinfo(h,p,type=socket.SOCK_STREAM),sys.stdout)"
 FIELDS = {
     "automation.failed": ("instanceId", "automationId", "summary"),
     "job.needs_input": ("instanceId", "projectId", "jobId", "questionId", "question"),
@@ -71,24 +73,23 @@ def check_url(url):
     return parsed, port
 
 
-def resolve_callback(host, port, timeout):
+def resolve_callback(host, port, timeout, slots):
     # getaddrinfo cannot be cancelled portably in a Python thread. A bounded
     # subprocess lets a DNS stall be terminated without leaking workers.
     expires = time.monotonic() + timeout
-    if timeout <= 0 or not RESOLVER_SLOTS.acquire(timeout=timeout):
+    if timeout <= 0 or not slots.acquire(timeout=timeout):
         raise OSError("callback DNS deadline exceeded")
     try:
         remaining = expires - time.monotonic()
         if remaining <= 0:
             raise OSError("callback DNS deadline exceeded")
-        code = "import json,socket,sys; h,p=json.load(sys.stdin); json.dump(socket.getaddrinfo(h,p,type=socket.SOCK_STREAM),sys.stdout)"
-        result = subprocess.run([sys.executable, "-I", "-c", code], input=json.dumps([host, port]),
+        result = subprocess.run([sys.executable, "-I", "-c", DNS_LOOKUP_CODE], input=json.dumps([host, port]),
                                 capture_output=True, text=True, timeout=remaining, check=True)
         return [(family, kind, proto, canon, tuple(address)) for family, kind, proto, canon, address in json.loads(result.stdout)]
     except (subprocess.SubprocessError, OSError, ValueError) as exc:
         raise OSError("callback DNS failed") from exc
     finally:
-        RESOLVER_SLOTS.release()
+        slots.release()
 
 
 def public_address(address):
@@ -100,11 +101,12 @@ def public_address(address):
                     or ip in ipaddress.ip_network("2001::/23") or ip in ipaddress.ip_network("2002::/16"))))
 
 
-def webhook(url, body, headers):
+def webhook(url, body, headers, *, verification=False):
     """Resolve each request, reject non-public answers, dial IP while checking TLS hostname."""
     parsed, port = check_url(url)
     deadline = time.monotonic() + CALLBACK_TIMEOUT
-    addresses = resolve_callback(parsed.hostname, port, CALLBACK_TIMEOUT)
+    slots = VERIFICATION_RESOLVER_SLOTS if verification else DELIVERY_RESOLVER_SLOTS
+    addresses = resolve_callback(parsed.hostname, port, CALLBACK_TIMEOUT, slots)
     if not addresses:
         raise OSError("callback has no addresses")
     for _, _, _, _, addr in addresses:
@@ -159,9 +161,14 @@ def webhook(url, body, headers):
     raise OSError("callback connection failed") from last
 
 
+def verification_webhook(url, body, headers):
+    return webhook(url, body, headers, verification=True)
+
+
 class Bridge:
     def __init__(self, db_path, config_path, transport=webhook, workers=4):
         self.config_path, self.transport = config_path, transport
+        self.verification_transport = verification_webhook if transport is webhook else transport
         self.owner_limit = max(1, workers // 2)
         self.lock = threading.RLock()
         self.condition = threading.Condition(self.lock)
@@ -279,7 +286,7 @@ class Bridge:
                 headers = {"Content-Type": "application/json", "webhook-id": message_id, "webhook-timestamp": timestamp,
                            "webhook-signature": signatures(message_id, timestamp, body, [secret]), "X-MCP-Subscription-Id": sub_id}
                 try:
-                    status, result = self.transport(url, body, headers)
+                    status, result = self.verification_transport(url, body, headers)
                     answer = json.loads(result)
                     if not 200 <= status < 300 or not isinstance(answer, dict) or not isinstance(answer.get("challenge"), str) or not hmac.compare_digest(answer["challenge"], challenge):
                         raise ValueError("challenge_failed")
