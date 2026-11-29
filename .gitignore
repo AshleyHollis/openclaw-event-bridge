@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+*.sqlite*
+.venv/
+config.json
+node_modules/
