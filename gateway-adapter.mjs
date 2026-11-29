@@ -13,8 +13,10 @@ export function eventFromCron(instanceId, automationIds, frame) {
   if (frame?.event !== 'cron' || !p || p.action !== 'finished' ||
       (p.status !== 'error' && p.completionStatus !== 'failed') ||
       !bounded(instanceId) || !bounded(p.jobId) || !automationIds.includes(p.jobId) ||
-      !Number.isSafeInteger(p.runAtMs) || p.runAtMs <= 0) return null;
-  const time = new Date(p.runAtMs);
+      !Number.isSafeInteger(p.runAtMs) || p.runAtMs <= 0 ||
+      !Number.isSafeInteger(p.durationMs) || p.durationMs < 0 ||
+      !Number.isSafeInteger(p.runAtMs + p.durationMs)) return null;
+  const time = new Date(p.runAtMs + p.durationMs);
   if (Number.isNaN(time.valueOf())) return null;
   const identity = JSON.stringify(['gateway-cron-failure-v1', instanceId, p.jobId, p.runAtMs]);
   return {
